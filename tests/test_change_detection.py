@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import functools
 import os
 import shlex
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
@@ -39,6 +41,19 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout.strip()
 
 
+def _head_sha(repo: Path) -> str:
+    head_file = repo / ".git" / "HEAD"
+    if head_file.is_file():
+        head_ref = head_file.read_text(encoding="utf-8").strip()
+        if head_ref.startswith("ref: "):
+            ref_file = repo / ".git" / head_ref.removeprefix("ref: ")
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8").strip()
+        elif len(head_ref) == 40:
+            return head_ref
+    return _git(repo, "rev-parse", "HEAD")
+
+
 def _commit(repo: Path, *paths: str) -> str:
     for name in paths:
         path = repo / name
@@ -46,17 +61,45 @@ def _commit(repo: Path, *paths: str) -> str:
         path.write_text("Changed content.\n", encoding="utf-8")
     _git(repo, "add", ".")
     _git(repo, "commit", "--allow-empty", "-m", "Record test changes")
-    return _git(repo, "rev-parse", "HEAD")
+    return _head_sha(repo)
 
 
-@pytest.fixture
-def change_repo(tmp_path: Path) -> tuple[Path, str]:
-    repo = tmp_path / "source"
+@functools.lru_cache(maxsize=1)
+def _bash_executable() -> str:
+    if os.name == "nt":
+        # Resolve Git for Windows' Bash instead of the system WSL launcher.
+        git_exec_path = Path(
+            subprocess.run(
+                ["git", "--exec-path"],
+                check=True,
+                capture_output=True,
+                text=True,
+                env=_environment(),
+                timeout=SUBPROCESS_TIMEOUT_SECONDS,
+            ).stdout.strip()
+        )
+        return str(git_exec_path.parents[2] / "bin/bash.exe")
+    bash = shutil.which("bash")
+    assert bash is not None
+    return bash
+
+
+@pytest.fixture(scope="module")
+def _change_repo_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, str]:
+    repo = tmp_path_factory.mktemp("change_repo_template") / "source"
     repo.mkdir()
     _git(repo, "init", "--initial-branch=main")
     _git(repo, "config", "user.name", "Change detection test")
     _git(repo, "config", "user.email", "change-test@example.invalid")
     return repo, _commit(repo)
+
+
+@pytest.fixture
+def change_repo(tmp_path: Path, _change_repo_template: tuple[Path, str]) -> tuple[Path, str]:
+    template_repo, base = _change_repo_template
+    repo = tmp_path / "source"
+    shutil.copytree(template_repo, repo)
+    return repo, base
 
 
 def _detect(
@@ -68,13 +111,7 @@ def _detect(
     extra_env: dict[str, str] | None = None,
     bash_args: list[str] | None = None,
 ) -> bool:
-    if os.name == "nt":
-        # Resolve Git for Windows' Bash instead of the system WSL launcher.
-        git_exec_path = Path(_git(repo, "--exec-path"))
-        bash = str(git_exec_path.parents[2] / "bin/bash.exe")
-    else:
-        bash = shutil.which("bash")
-        assert bash is not None
+    bash = _bash_executable()
     output = repo.parent / "github-output"
     output.write_text("", encoding="utf-8")
     env = _environment()
@@ -92,6 +129,48 @@ def _detect(
     value = output.read_text(encoding="utf-8")
     assert value in ("run=true\n", "run=false\n"), (value, result.stderr)
     return value == "run=true\n"
+
+
+def _detect_modes(
+    repo: Path,
+    modes: Sequence[str],
+    base: str,
+    head: str,
+) -> dict[str, bool]:
+    # Run the real detector script for every mode in one Bash process to cut shell startup overhead.
+    bash = _bash_executable()
+    script = (
+        'set -euo pipefail; detector="$1"; base="$2"; head="$3"; out_dir="$4"; shift 4; '
+        'i=0; for mode in "$@"; do '
+        'out="$out_dir/github-output-$i"; : > "$out"; '
+        'GITHUB_OUTPUT="$out" "$detector" "$mode" "$base" "$head"; '
+        "i=$((i + 1)); done"
+    )
+    result = subprocess.run(
+        [
+            bash,
+            "-c",
+            script,
+            "bash",
+            DETECTOR.as_posix(),
+            base,
+            head,
+            repo.parent.as_posix(),
+            *modes,
+        ],
+        cwd=repo,
+        env=_environment(),
+        capture_output=True,
+        text=True,
+        timeout=SUBPROCESS_TIMEOUT_SECONDS,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    outcomes: dict[str, bool] = {}
+    for index, mode in enumerate(modes):
+        value = (repo.parent / f"github-output-{index}").read_text(encoding="utf-8")
+        assert value in ("run=true\n", "run=false\n"), (mode, value, result.stderr)
+        outcomes[mode] = value == "run=true\n"
+    return outcomes
 
 
 @pytest.mark.parametrize(
@@ -149,13 +228,14 @@ def test_changed_paths_select_owning_checks(
     repo, base = change_repo
     head = _commit(repo, path)
 
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-only", "docs-deploy"), base, head)
     for mode, expected in (
         ("code", code),
         ("docs", docs),
         ("docs-only", docs_only),
         ("docs-deploy", docs),
     ):
-        assert _detect(repo, mode, base, head) is expected, mode
+        assert outcomes[mode] is expected, mode
 
 
 def test_mixed_push_builds_docs_and_checks_code_without_deploying(
@@ -165,10 +245,11 @@ def test_mixed_push_builds_docs_and_checks_code_without_deploying(
     _commit(repo, "src/agents/run.py")
     head = _commit(repo, "docs/index.md")
 
-    assert _detect(repo, "code", base, head)
-    assert _detect(repo, "docs", base, head)
-    assert not _detect(repo, "docs-only", base, head)
-    assert not _detect(repo, "docs-deploy", base, head)
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-only", "docs-deploy"), base, head)
+    assert outcomes["code"]
+    assert outcomes["docs"]
+    assert not outcomes["docs-only"]
+    assert not outcomes["docs-deploy"]
 
 
 @pytest.mark.parametrize(
@@ -193,9 +274,10 @@ def test_docs_deploy_allows_examples_and_accompanying_example_tests(
     repo, base = change_repo
     head = _commit(repo, *paths)
 
-    assert _detect(repo, "code", base, head)
-    assert not _detect(repo, "docs-only", base, head)
-    assert _detect(repo, "docs-deploy", base, head) is deploy
+    outcomes = _detect_modes(repo, ("code", "docs-only", "docs-deploy"), base, head)
+    assert outcomes["code"]
+    assert not outcomes["docs-only"]
+    assert outcomes["docs-deploy"] is deploy
 
 
 @pytest.mark.parametrize(
@@ -244,10 +326,11 @@ def test_unknown_base_requires_checks_and_denies_deployment(
     head = _commit(repo, "docs/index.md")
     base = {"unavailable": MISSING_SHA, "new-branch": ZERO_SHA, "missing-input": ""}[base_kind]
 
-    assert _detect(repo, "code", base, head)
-    assert _detect(repo, "docs", base, head)
-    assert not _detect(repo, "docs-only", base, head)
-    assert not _detect(repo, "docs-deploy", base, head)
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-only", "docs-deploy"), base, head)
+    assert outcomes["code"]
+    assert outcomes["docs"]
+    assert not outcomes["docs-only"]
+    assert not outcomes["docs-deploy"]
 
 
 def test_unknown_head_requires_checks_and_denies_deployment(
@@ -304,8 +387,9 @@ def test_failed_diff_cannot_skip_checks_or_authorize_deployment(
 def test_empty_diff_does_not_run_checks_or_deploy(change_repo: tuple[Path, str]) -> None:
     repo, base = change_repo
 
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-only", "docs-deploy"), base, base)
     for mode in ("code", "docs", "docs-only", "docs-deploy"):
-        assert not _detect(repo, mode, base, base)
+        assert not outcomes[mode]
 
 
 def test_rename_into_docs_still_counts_removed_code(change_repo: tuple[Path, str]) -> None:
@@ -315,10 +399,11 @@ def test_rename_into_docs_still_counts_removed_code(change_repo: tuple[Path, str
     _git(repo, "mv", "src/old.py", "docs/new.md")
     head = _commit(repo)
 
-    assert _detect(repo, "code", base, head)
-    assert _detect(repo, "docs", base, head)
-    assert not _detect(repo, "docs-only", base, head)
-    assert not _detect(repo, "docs-deploy", base, head)
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-only", "docs-deploy"), base, head)
+    assert outcomes["code"]
+    assert outcomes["docs"]
+    assert not outcomes["docs-only"]
+    assert not outcomes["docs-deploy"]
 
 
 def test_code_mode_retains_merge_base_and_head_fallback(change_repo: tuple[Path, str]) -> None:
@@ -420,10 +505,11 @@ def test_deployment_input_changes_build_and_deploy_docs(
     repo, base = change_repo
     head = _commit(repo, deployment_input, *mixed_paths)
 
-    assert _detect(repo, "code", base, head)
-    assert _detect(repo, "docs", base, head)
-    assert _detect(repo, "docs-deploy", base, head)
-    assert not _detect(repo, "docs-only", base, head)
+    outcomes = _detect_modes(repo, ("code", "docs", "docs-deploy", "docs-only"), base, head)
+    assert outcomes["code"]
+    assert outcomes["docs"]
+    assert outcomes["docs-deploy"]
+    assert not outcomes["docs-only"]
 
 
 def test_docs_build_and_publish_have_separate_permissions() -> None:

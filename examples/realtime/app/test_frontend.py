@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 import pytest_asyncio
-from playwright.async_api import Page, async_playwright, expect
+from playwright.async_api import Browser, Page, async_playwright, expect
 
 from agents import RunContextWrapper
 from agents.realtime.events import RealtimeEventInfo, RealtimeToolEnd
@@ -18,43 +18,52 @@ from examples.realtime.app.agent import get_weather, triage_agent, update_seat
 from examples.realtime.app.server import RealtimeWebSocketManager
 
 STATIC = Path(__file__).parent / "static"
+pytestmark = pytest.mark.asyncio(loop_scope="module")
 
 
-@pytest_asyncio.fixture(loop_scope="function")
-async def page() -> AsyncIterator[Page]:
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def browser() -> AsyncIterator[Browser]:
+    # Reuse one Chromium process across tests while isolating every test in a fresh BrowserContext.
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch()
-        context = await browser.new_context()
-
-        # Serve only the demo's static files; no server or model connection is opened.
-        async def serve(route):
-            files = {
-                "http://demo.test/": ("index.html", "text/html"),
-                "http://demo.test/app.js": ("app.js", "application/javascript"),
-            }
-            if route.request.url in files:
-                name, content_type = files[route.request.url]
-                await route.fulfill(path=STATIC / name, content_type=content_type)
-            else:
-                await route.abort()
-
-        await context.route("**/*", serve)
-        await context.add_init_script("""
-            window.sentMessages = [];
-            window.WebSocket = class {
-                static OPEN = 1;
-                constructor() { this.readyState = 1; window.demoSocket = this; }
-                send(message) { window.sentMessages.push(JSON.parse(message)); }
-            };
-        """)
-        page = await context.new_page()
-        await page.goto("http://demo.test/")
-        await page.locator("#connectBtn").click()
         try:
-            yield page
+            yield browser
         finally:
-            await context.close()
             await browser.close()
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def page(browser: Browser) -> AsyncIterator[Page]:
+    context = await browser.new_context()
+
+    # Serve only the demo's static files; no server or model connection is opened.
+    async def serve(route):
+        files = {
+            "http://demo.test/": ("index.html", "text/html"),
+            "http://demo.test/app.js": ("app.js", "application/javascript"),
+        }
+        if route.request.url in files:
+            name, content_type = files[route.request.url]
+            await route.fulfill(path=STATIC / name, content_type=content_type)
+        else:
+            await route.abort()
+
+    await context.route("**/*", serve)
+    await context.add_init_script("""
+        window.sentMessages = [];
+        window.WebSocket = class {
+            static OPEN = 1;
+            constructor() { this.readyState = 1; window.demoSocket = this; }
+            send(message) { window.sentMessages.push(JSON.parse(message)); }
+        };
+    """)
+    page = await context.new_page()
+    await page.goto("http://demo.test/")
+    await page.locator("#connectBtn").click()
+    try:
+        yield page
+    finally:
+        await context.close()
 
 
 async def receive(page: Page, event: dict[str, Any]) -> None:

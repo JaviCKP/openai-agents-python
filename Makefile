@@ -204,8 +204,9 @@ integration-tests-extras:
 
 .PHONY: coverage
 coverage:
-	
-	uv run coverage run -m pytest
+	uv run coverage erase
+	AGENTS_COVERAGE_PARALLEL=1 $(MAKE) tests
+	uv run coverage combine
 	uv run coverage xml -o coverage.xml
 	uv run coverage report -m --fail-under=85
 

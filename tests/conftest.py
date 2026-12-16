@@ -1,19 +1,55 @@
 from __future__ import annotations
 
+import atexit
 import os
 import sys
 from collections.abc import Mapping, MutableMapping
 
 import pytest
 
-from agents.models import _openai_shared
-from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-from agents.models.openai_responses import OpenAIResponsesModel
-from agents.run import set_default_agent_runner
-from agents.tracing.provider import DefaultTraceProvider
-from agents.tracing.setup import set_trace_provider
+_PARALLEL_COVERAGE = None
 
-from .testing_processor import SPAN_PROCESSOR_TESTING
+
+def _should_collect_parallel_coverage() -> bool:
+    if os.environ.get("AGENTS_COVERAGE_PARALLEL") != "1":
+        return False
+    if os.environ.get("PYTEST_XDIST_WORKER"):
+        return True
+    # Only skip the xdist controller process; standalone serial runs still collect coverage.
+    return not any(arg == "-n" or arg.startswith(("-n", "--numprocesses")) for arg in sys.argv[1:])
+
+
+def _stop_parallel_coverage() -> None:
+    global _PARALLEL_COVERAGE
+    cov = _PARALLEL_COVERAGE
+    if cov is None:
+        return
+    _PARALLEL_COVERAGE = None
+    cov.stop()
+    cov.save()
+
+
+if _should_collect_parallel_coverage():
+    import coverage
+
+    # Start coverage before importing agents so module-level definitions are measured.
+    _PARALLEL_COVERAGE = coverage.Coverage(data_suffix=True)
+    _PARALLEL_COVERAGE.start()
+    atexit.register(_stop_parallel_coverage)
+
+
+def pytest_unconfigure() -> None:
+    _stop_parallel_coverage()
+
+
+from agents.models import _openai_shared  # noqa: E402
+from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel  # noqa: E402
+from agents.models.openai_responses import OpenAIResponsesModel  # noqa: E402
+from agents.run import set_default_agent_runner  # noqa: E402
+from agents.tracing.provider import DefaultTraceProvider  # noqa: E402
+from agents.tracing.setup import set_trace_provider  # noqa: E402
+
+from .testing_processor import SPAN_PROCESSOR_TESTING  # noqa: E402
 
 _PROXY_ENVIRONMENT_VARIABLES = (
     "ALL_PROXY",
